@@ -1,0 +1,164 @@
+# Physical AI Practice 2 — обучение Franka Panda задаче PickCube
+
+Учебный проект по практикуму **«Введение в Physical AI»**: обучение манипулятора **Franka Emika Panda** поднимать куб и доставлять его в цель (**PandaPickCube**) в MuJoCo Playground (MJX) методом **PPO** (RSL-RL 3.x).
+
+Репозиторий: <https://github.com/Paphnuty66/physicalai-practice-2>
+
+## Возможности
+
+- Обучение с нуля в 4096 параллельных средах (GPU) или 64 (CPU/MPS) — `train.py` или `train.ipynb` (Colab).
+- Инференс политики: интерактивный просмотр через `mujoco.viewer` (VNC) или запись видео в `.mp4`.
+- Оценка метрик: `mean_reward`, захват куба (grasp rate), success rate.
+- Готовое Docker-окружение (GPU/CPU) с noVNC; автовыбор устройства `cuda → mps → cpu`.
+- OOD-эксперименты: смещение позиции куба (`--cube_x`, `--cube_y`) и шум наблюдений (`--obs_noise`).
+- Автотесты (`pytest`), скриншоты и таблицы экспериментов.
+
+## Стек
+
+Python 3 · MuJoCo/MJX 3.5.0 · MuJoCo Playground (`playground[learning]==0.1.0`) · JAX 0.6.2 · PyTorch 2.6.0 · RSL-RL 3.x (PPO) · imageio, TensorBoard, pytest · Docker (Xvfb, x11vnc, noVNC, supervisord)
+
+## Структура
+
+```text
+├── config.py               # Общий конфиг среды и сетей actor/critic
+├── train.py                # Обучение (RSL-RL PPO), CLI
+├── train.ipynb             # Самодостаточный ноутбук для Google Colab
+├── inference.py            # Инференс: просмотр (VNC) или запись mp4
+├── device_utils.py         # Автовыбор устройства/числа сред/MJX-бэкенда
+├── panda_teleop.py         # Ручное управление суставами Panda
+├── mujoco_sim.py           # Демо-сцена MuJoCo viewer (падающий куб)
+├── educational_outcomes.md # Образовательные результаты по 7 урокам
+├── environment/            # Dockerfile (GPU), Dockerfile.cpu, supervisord.conf
+├── scripts/                # run_container.sh, kill_container.sh
+├── tests/                  # test_env.py, test_train.py
+├── Скриншоты/              # 22 скриншота этапов и экспериментов
+└── Таблицы/                # find-the-parameters.xlsx, таблица_наблюдений.xlsx
+```
+
+## Быстрый старт
+
+Нужен **Docker** (для GPU — NVIDIA-драйвер и Container Toolkit). Все команды `python3`/`pytest` выполняются **внутри контейнера**.
+
+```bash
+git clone https://github.com/Paphnuty66/physicalai-practice-2.git
+cd physicalai-practice-2
+
+bash scripts/run_container.sh            # автовыбор GPU/CPU
+bash scripts/run_container.sh --cpu      # явно CPU
+bash scripts/run_container.sh --gpu      # явно GPU
+bash scripts/run_container.sh --rebuild  # пересобрать образ
+bash scripts/kill_container.sh           # удалить контейнеры
+```
+
+- GPU: образ `mujoco-vnc`, контейнер `mujoco-sim`; CPU: образ `mujoco-vnc-cpu`, контейнер `mujoco-sim-cpu`.
+- Проект монтируется в `/workspace`.
+- **noVNC**: <http://localhost:6080/vnc.html>, VNC-клиент: `localhost:5900`.
+- Удалённый сервер: `ssh -L 6080:localhost:6080 -L 5900:localhost:5900 USER@HOST`, затем открыть noVNC.
+
+**Без локальной GPU** — откройте `train.ipynb` в Google Colab (Runtime → GPU), выполняйте ячейки сверху вниз. Параметры задаются переменными `NUM_ENVS`, `MAX_ITERS`, `SAVE_INTERVAL`, `SEED`, `EXP_NAME`, `RESUME`, `DEVICE`, `LOG_ROOT`. На T4 при OOM уменьшите `NUM_ENVS` до `1024`/`512`. Логи складываются в `logs/<имя_эксперимента>/` внутри `LOG_ROOT`.
+
+## Обучение
+
+```bash
+python3 train.py
+python3 train.py --num_envs 4096 --max_iters 1001 --exp_name my_run
+python3 train.py --resume logs/my_run/model_150.pt
+```
+
+| Аргумент | По умолчанию | Описание |
+|---|---|---|
+| `--exp_name` | `PandaPickCube_YYYYMMDD_HHMMSS` | Имя эксперимента (`logs/<exp_name>/`) |
+| `--num_envs` | `4096` (CUDA) / `64` (CPU) | Число параллельных сред |
+| `--max_iters` | `1001` | Итераций обучения |
+| `--device` | авто `cuda:0 → mps → cpu` | Устройство PyTorch |
+| `--resume` | — | Продолжить с чекпоинта |
+| `--save_interval` | `50` | Частота сохранения чекпоинтов |
+| `--seed` | `1` | Random seed |
+
+В `logs/<имя_эксперимента>/` сохраняются `config.json`, чекпоинты `model_<N>.pt` и события TensorBoard (`tensorboard --logdir logs`).
+
+## Инференс
+
+```bash
+# Интерактивный просмотр (через VNC)
+python3 inference.py --checkpoint logs/my_run/model_300.pt
+
+# Запись видео
+python3 inference.py --checkpoint logs/my_run/model_500.pt --record video.mp4 --episodes 5
+
+# OOD-эксперимент: позиция куба и шум наблюдений
+python3 inference.py --checkpoint logs/my_run/model_500.pt --cube_x 0.5 --cube_y 0.1 --obs_noise 0.05
+```
+
+| Аргумент | По умолчанию | Описание |
+|---|---|---|
+| `--checkpoint` | **обязателен** | Путь к `model_N.pt` |
+| `--device` | авто | Устройство PyTorch |
+| `--record` | — | Путь к mp4; без флага — интерактивный `mujoco.viewer` |
+| `--episodes` | `5` | Число эпизодов |
+| `--seed` | `42` | Random seed |
+| `--cube_x`, `--cube_y` | случайно | Начальная позиция куба |
+| `--obs_noise` | `0.0` | СКО шума наблюдений на каждом шаге |
+
+Метрики: **захват** — куб поднялся выше `GRASP_Z_THRESHOLD = 0.2`; **успех** — расстояние куб–цель в конце эпизода меньше `SUCCESS_THRESHOLD = 0.05` м. Сравнение запусков без флагов и с флагами показывает границы робастности политики (OOD); domain randomization — способ её повысить.
+
+## Дополнительные скрипты
+
+- `python3 panda_teleop.py` — ручное управление суставами Panda в `mujoco.viewer` (`Ctrl+M` — слайдеры, `Ctrl+R` — сброс, `Пробел` — пауза, `Esc` — выход).
+- `python3 mujoco_sim.py` — простая демо-сцена (плоскость и падающий куб) для проверки viewer/VNC.
+
+## Конфигурация
+
+Параметры задаются в `config.py` (общие для обучения и инференса) и через флаги/поля конфига среды (подробнее — `Таблицы/find-the-parameters.xlsx`):
+
+| Параметр | Где | По умолчанию |
+|---|---|---|
+| Среда | `config.py` → `ENV_NAME` | `PandaPickCube` |
+| `num_envs` | `train.py --num_envs` | `4096` (CUDA) / `64` (CPU) |
+| `max_iters` | `train.py --max_iters` | `1001` |
+| `learning_rate` | `algorithm.learning_rate` | `0.001` |
+| Actor/Critic hidden dims | `ACTOR_HIDDEN_DIMS`, `CRITIC_HIDDEN_DIMS` | `[512, 256, 128]` |
+| Активация / `init_noise_std` | `ACTIVATION`, `INIT_NOISE_STD` | `elu` / `1.0` |
+| `gripper_box` | `env_cfg.reward_config.scales.gripper_box` | `4.0` |
+| `box_target`, `robot_target_qpos` | `env_cfg.reward_config.scales` | веса наград Playground |
+
+Особенности: `build_runner_cfg()` переводит конфиг Playground в формат RSL-RL 3.x; на CPU MJX-бэкенд переключается с `warp` на `jax`; чекпоинты с GPU грузятся с `map_location=device`.
+
+> **Важно:** в текущей рабочей копии `train.py` включена строка `env_cfg.reward_config.scales.gripper_box = 0.0` (эксперимент `gripper_box_zero`). Для baseline со стандартной наградой её нужно убрать.
+
+## Тесты
+
+```bash
+pytest tests -v
+```
+
+- `tests/test_env.py` — загрузка `PandaPickCube`, размеры наблюдений, `action_size == 8` (7 DOF + захват), `reset`/`step` под `jax.jit`.
+- `tests/test_train.py` — RSL-RL конфиг (PPO), `RSLRLBraxWrapper` (64 среды), 2 итерации обучения и сохранение чекпоинта.
+
+## Результаты экспериментов
+
+Из `Таблицы/таблица_наблюдений.xlsx` (1001 итерация, SR — success rate на 10 эпизодах):
+
+| Эксперимент | Изменение | `mean_reward` | SR | Время | Поведение |
+|---|---|---|---|---|---|
+| baseline | — | 1388.55 | 9/10 | 118.9 мин | Дотягивается, захватывает, переносит куб к цели |
+| `num_envs_2048` | `--num_envs 2048` | 1310.80 | 10/10 | 38.6 мин | Уверенно доставляет куб к цели |
+| `box_target_strong` | `scales.box_target = 40.0` | 1059.90 | 0/10 | 64.1 мин | Подходит к кубу, но гриппер не смыкается |
+| `qpos_strong` | `scales.robot_target_qpos = 30.0` | 4530.38 | 0/10 | 82.5 мин | Робот стоит неподвижно |
+| `gripper_box_zero` | `scales.gripper_box = 0.0` | 82.16 | 0/10 | 76.4 мин | Робот неподвижен, к кубу не подходит |
+
+Вывод: изменение весов наград легко приводит к локальным оптимумам (захват не формируется), а уменьшение `num_envs` вдвое ускоряет обучение без потери качества.
+
+Скриншоты этапов и экспериментов — в папке [`Скриншоты/`](Скриншоты): baseline (2–4), TensorBoard (5, 6, 11), эксперименты (7, 13–22), изменения в коде (12, 16, 19).
+
+Образовательные результаты по 7 урокам практики — в [`educational_outcomes.md`](educational_outcomes.md).
+
+## Устранение неполадок
+
+| Проблема | Решение |
+|---|---|
+| Нужен GPU-режим без `nvidia-smi` | Установите драйвер NVIDIA и Container Toolkit или запустите `--cpu` |
+| Падает MJX/`warp` на CPU | Убедитесь, что вызывается `apply_mjx_overrides_to_playground_cfg()` до `registry.load()` |
+| OOM в Colab (T4) | Уменьшите `NUM_ENVS` до `1024` или `512` |
+| Чекпоинт с GPU на CPU/MPS | Загружайте с `map_location=device` (уже в `inference.py`) |
+| Нет доступа к viewer на сервере | SSH-туннель `-L 6080:... -L 5900:...` и <http://localhost:6080/vnc.html> |
